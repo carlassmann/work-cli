@@ -92,8 +92,9 @@ async function runInSlot(options: SlotOptions, command: ReadonlyArray<string>, h
   for (const signal of ignored) process.off(signal, ignoreSignal)
   if (exit.error) console.error(`work slot: ${exit.error.message}`)
 
-  // Hold the slot for a daemon the command started, even when the command failed.
-  if (handoffPidFile) {
+  // Hold the slot for a daemon the command started, even when the command failed;
+  // a command that never started cannot have started one.
+  if (handoffPidFile && !exit.error) {
     const pid = await startedDaemonPid(handoffPidFile, spawnedAt, childStart)
     await rejoining
     if (pid !== null) {

@@ -15,6 +15,7 @@ type Pool = { leases: Array<SlotLease>; waiting: Array<Waiter> }
 // Pools need no registration: any name works and gets the "*" limit, or this one.
 const DEFAULT_POOL_LIMIT = 2
 const ANY_POOL = "*"
+const KILL_GRACE_MS = 3_000
 
 const pools = new Map<string, Pool>()
 const connections = new Map<string, Set<net.Socket>>()
@@ -229,12 +230,17 @@ async function handleClientMessage(socket: net.Socket, name: string, message: Sl
 
 // Without work slot, killing the agent's process group would end the command too. The command
 // runs in its own group, so when its client is killed, end the command the same way.
+// A harness that gets no reaction to SIGTERM kills the group, so a command ignoring it is killed too.
 function terminateCommands(socket: net.Socket) {
-  for (const group of groupsOfSocket.get(socket) ?? []) {
-    try {
-      process.kill(-group, "SIGTERM")
-    } catch {}
-  }
+  const groups = groupsOfSocket.get(socket) ?? []
+  for (const group of groups) signalGroup(group, "SIGTERM")
+  if (groups.length > 0) setTimeout(() => groups.filter(groupAlive).forEach((group) => signalGroup(group, "SIGKILL")), KILL_GRACE_MS).unref()
+}
+
+function signalGroup(group: number, signal: NodeJS.Signals) {
+  try {
+    process.kill(-group, signal)
+  } catch {}
 }
 
 // Adds a process to the caller's lease: its command, and later any long-lived process it started.

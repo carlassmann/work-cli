@@ -174,10 +174,10 @@ describe("work slot", () => {
     assert.notEqual((await slot(["status", "--", "echo", "hi"])).exitCode, 0)
   })
 
-  test("ends the command when its client is killed, like a process group kill would", async () => {
+  test("ends the command when its client is killed, like a process group kill would, even if it ignores SIGTERM", async () => {
     const { cwd, spawnSlot, status } = await machine({ ci: 1 })
     const pidFile = path.join(cwd, "command.pid")
-    const client = spawnSlot(["ci", "--", "sh", "-c", `echo $$ > ${pidFile}; sleep 30`])
+    const client = spawnSlot(["ci", "--", "sh", "-c", `trap '' TERM; echo $$ > ${pidFile}; sleep 30`])
     await waitFor(async () => (await status())[0]?.leases[0]?.holders.length === 1)
 
     client.kill("SIGKILL")
