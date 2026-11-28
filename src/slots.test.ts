@@ -11,9 +11,15 @@ async function machine(limits: Record<string, number>) {
   const options = { cwd, stateRoot: await tempDir("work-cli-state-"), env: { XDG_CONFIG_HOME: configHome } }
   return {
     cwd,
+    work: (args: Array<string>) => runCli(args, options),
     slot: (args: Array<string>) => runCli(["slot", ...args], options),
     status: async () => JSON.parse((await runCli(["slot", "status", "--json"], options)).stdout) as Array<{ pool: string; leases: Array<{ holders: Array<{ pid: number }>; key?: string }> }>,
   }
+}
+
+// Like a browser daemon: its own session, so the command's process group does not cover it.
+function startDaemonScript(pidFile: string) {
+  return `node -e 'const c = require("child_process").spawn("sleep", ["30"], { detached: true, stdio: "ignore" }); require("fs").writeFileSync(process.argv[1], String(c.pid)); c.unref()' ${pidFile}`
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -59,7 +65,7 @@ describe("work slot", () => {
 
   test("passes the exit code, lease and limit to the command", async () => {
     const { slot } = await machine({ "*": 3 })
-    const result = await slot(["--", "sh", "-c", `echo "$WORK_SLOT_LIMIT $WORK_SLOT_DEFAULT"; exit 7`])
+    const result = await slot(["--", "sh", "-c", `echo "$WORK_POOL_LIMIT $WORK_SLOT_DEFAULT"; exit 7`])
 
     assert.equal(result.exitCode, 7)
     assert.match(result.stdout, /^3 [0-9a-f-]{36}\n$/)
@@ -91,14 +97,12 @@ describe("work slot", () => {
     const { cwd, slot, status } = await machine({ browser: 1 })
     const pidFile = path.join(cwd, "daemon.pid")
 
-    const start = await slot(["browser", "--handoff-pid-file", pidFile, "--", "sh", "-c", `sleep 30 > /dev/null 2>&1 & echo $! > ${pidFile}`])
+    const start = await slot(["browser", "--handoff-pid-file", pidFile, "--", "sh", "-c", startDaemonScript(pidFile)])
 
     assert.equal(start.exitCode, 0)
     const daemonPid = Number((await fs.readFile(pidFile, "utf8")).trim())
     await sleep(700)
-    const leases = (await status())[0]?.leases ?? []
-    assert.equal(leases.length, 1)
-    assert.ok(leases[0]!.holders.some((holder) => holder.pid === daemonPid))
+    assert.deepEqual((await status())[0]?.leases.map((lease) => lease.holders.map((holder) => holder.pid)), [[daemonPid]])
 
     process.kill(daemonPid)
     await waitFor(async () => (await status())[0]?.leases.length === 0)
@@ -127,8 +131,38 @@ describe("work slot", () => {
 
   test("limits pools named like object properties", async () => {
     const { slot } = await machine({})
-    const result = await slot(["constructor", "--", "sh", "-c", "echo $WORK_SLOT_LIMIT"])
+    const result = await slot(["constructor", "--", "sh", "-c", "echo $WORK_POOL_LIMIT"])
 
     assert.equal(result.stdout, "2\n")
+  })
+
+  test("keeps a slot for the hand-off when workd restarts while the command runs", async () => {
+    const { cwd, work, slot, status } = await machine({ browser: 1 })
+    const pidFile = path.join(cwd, "daemon.pid")
+    const gate = path.join(cwd, "gate")
+    const launch = slot(["browser", "--handoff-pid-file", pidFile, "--", "sh", "-c", `while [ ! -f ${gate} ]; do sleep 0.05; done; ${startDaemonScript(pidFile)}`])
+    await waitFor(async () => (await status())[0]?.leases.length === 1)
+
+    await work(["daemon", "stop"])
+    await sleep(800)
+    await writeFile(gate, "")
+
+    assert.equal((await launch).exitCode, 0)
+    const daemonPid = Number((await fs.readFile(pidFile, "utf8")).trim())
+    await sleep(700)
+    assert.ok((await status())[0]?.leases[0]?.holders.some((holder) => holder.pid === daemonPid))
+    process.kill(daemonPid)
+  })
+
+  test("nested calls work in a pool whose name looks like a variable", async () => {
+    const { cwd, slot } = await machine({ limit: 1 })
+    const result = await slot(["limit", "--", "bun", path.resolve("src/main.ts"), "-C", cwd, "slot", "limit", "--", "echo", "inner"])
+
+    assert.equal(result.stdout, "inner\n")
+  })
+
+  test("rejects a command after status", async () => {
+    const { slot } = await machine({})
+    assert.notEqual((await slot(["status", "--", "echo", "hi"])).exitCode, 0)
   })
 })

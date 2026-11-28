@@ -1,5 +1,5 @@
 import crypto from "node:crypto"
-import { readFileSync } from "node:fs"
+import { readdirSync, readFileSync } from "node:fs"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -58,14 +58,30 @@ function send(socket: net.Socket, event: SlotEvent) {
   if (!socket.destroyed) socket.write(`${JSON.stringify(event)}\n`)
 }
 
-function isZombie(pid: number) {
-  if (process.platform !== "linux") return false
+// Fields after the command name: state, ppid, pgrp, ...
+function procStat(pid: string | number) {
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
-    return stat.slice(stat.lastIndexOf(")") + 2, stat.lastIndexOf(")") + 3) === "Z"
+    const [state, , group] = stat.slice(stat.lastIndexOf(")") + 2).split(" ")
+    return { zombie: state === "Z", group: Number(group) }
   } catch {
-    return false
+    return null
   }
+}
+
+function isZombie(pid: number) {
+  return process.platform === "linux" && procStat(pid)?.zombie === true
+}
+
+// Zombies still receive signals, so on Linux a group without a living leader is checked member by member.
+function groupAlive(leader: number) {
+  if (signalReaches(leader) && !isZombie(leader)) return true
+  if (process.platform !== "linux") return signalReaches(-leader)
+  return readdirSync("/proc").some((entry) => {
+    if (!/^\d+$/.test(entry)) return false
+    const stat = procStat(entry)
+    return stat !== null && stat.group === leader && !stat.zombie
+  })
 }
 
 function signalReaches(target: number) {
@@ -79,7 +95,7 @@ function signalReaches(target: number) {
 
 // PIDs are only reused after death, and the 500ms reaper notices the death first.
 function holderAlive(holder: SlotHolder) {
-  if (holder.group) return signalReaches(-holder.pid)
+  if (holder.group) return groupAlive(holder.pid)
   return signalReaches(holder.pid) && !isZombie(holder.pid)
 }
 
@@ -139,6 +155,7 @@ function connect(socket: net.Socket, leaseId: string) {
 
 async function admit(name: string) {
   const entry = pool(name)
+  if (entry.waiting.length === 0) return
   const limit = limitFor(await readPoolLimits(), name)
   const stillWaiting: Array<Waiter> = []
 
@@ -187,7 +204,8 @@ export function handleSlotConnection(socket: net.Socket, request: SlotRequest) {
     while ((newline = buffer.indexOf("\n")) !== -1) {
       const line = buffer.slice(0, newline)
       buffer = buffer.slice(newline + 1)
-      void hold(socket, request.pool, JSON.parse(line) as SlotHoldRequest)
+      void Promise.resolve()
+        .then(() => hold(socket, request.pool, JSON.parse(line) as SlotHoldRequest))
         .catch((cause) => send(socket, { event: "error", error: describe(cause) }))
     }
   })
@@ -207,7 +225,7 @@ async function hold(socket: net.Socket, name: string, request: SlotHoldRequest) 
   if (!lease) return send(socket, { event: "error", error: "no slot is held on this connection" })
 
   // A group outlives a leader that exits right after starting background work.
-  const elapsed = await processElapsedMs(request.pid) ?? (request.group && signalReaches(-request.pid) ? 0 : null)
+  const elapsed = await processElapsedMs(request.pid) ?? (request.group && groupAlive(request.pid) ? 0 : null)
   if (elapsed === null) return send(socket, { event: "error", error: `pid ${request.pid} is not running` })
 
   if (!lease.holders.some((holder) => holder.pid === request.pid)) {

@@ -5,7 +5,7 @@ import { spawn } from "node:child_process"
 import { ensureDaemon, sendDaemon } from "./daemon-client.js"
 import { parseArgs } from "./parse.js"
 import { errResult, ok } from "./result.js"
-import { processElapsedMs } from "./shell.js"
+import { processElapsedMs, processStartTicks } from "./shell.js"
 import { daemonSocketFile } from "./state.js"
 import { DAEMON_PROTOCOL_VERSION } from "./types.js"
 import type { Result } from "./result.js"
@@ -19,7 +19,7 @@ const REPORT_INTERVAL_MS = 10_000
 const RECONNECT_DELAY_MS = 500
 const MAX_RECONNECTS = 20
 
-type SlotOptions = { pool: string; label: string; key?: string }
+type SlotOptions = { pool: string; label: string; key?: string; rejoinLease?: string }
 
 export async function runSlot(args: ReadonlyArray<string>): Promise<Result<void>> {
   const parsed = parseArgs(args, {
@@ -28,8 +28,8 @@ export async function runSlot(args: ReadonlyArray<string>): Promise<Result<void>
   })
   if (!parsed.ok) return parsed
   const [named, extra] = parsed.value.positional
-  if (named === "status" && !extra) return printStatus(parsed.value.flags.json)
   const command = parsed.value.rest
+  if (named === "status") return extra || command ? errResult("CLIError", USAGE) : printStatus(parsed.value.flags.json)
   if (extra || !command || command.length === 0) return errResult("CLIError", USAGE)
 
   const { key } = parsed.value.flags
@@ -44,7 +44,18 @@ function leaseEnvName(pool: string) {
 async function runInSlot(options: SlotOptions, command: ReadonlyArray<string>, handoffPidFile: string | undefined): Promise<Result<void>> {
   const acquired = await acquireSlot(options)
   if (!acquired.ok) return acquired
-  const slot = acquired.value
+  let slot = acquired.value
+  // When workd restarts, the slot lives on through its persisted holders; rejoin it at once,
+  // so a hand-off after the command exits still finds it.
+  let rejoining: Promise<unknown> = Promise.resolve()
+  const rejoinWhenLost = (current: Slot) => void current.lost.then(() => {
+    rejoining = acquireSlot({ ...options, rejoinLease: current.lease }).then((rejoined) => {
+      if (!rejoined.ok) return
+      slot = rejoined.value
+      rejoinWhenLost(slot)
+    })
+  })
+  rejoinWhenLost(slot)
 
   // Agents run commands without a terminal; there an own process group lets the slot cover
   // everything the command starts. At a terminal the command must stay in the foreground group.
@@ -53,8 +64,9 @@ async function runInSlot(options: SlotOptions, command: ReadonlyArray<string>, h
   const child = spawn(command[0]!, command.slice(1), {
     stdio: "inherit",
     detached: ownGroup,
-    env: { ...process.env, [leaseEnvName(options.pool)]: slot.lease, WORK_SLOT_LIMIT: String(slot.limit) },
+    env: { ...process.env, [leaseEnvName(options.pool)]: slot.lease, WORK_POOL_LIMIT: String(slot.limit) },
   })
+  const childStart = child.pid ? processStartTicks(child.pid) : null
   const exited = new Promise<{ code: number; error?: Error }>((resolve) => {
     child.on("error", (error) => resolve({ code: 127, error }))
     child.on("exit", (code, signal) => resolve({ code: code ?? 128 + signalNumber(signal) }))
@@ -64,7 +76,8 @@ async function runInSlot(options: SlotOptions, command: ReadonlyArray<string>, h
       process.kill(ownGroup ? -child.pid! : child.pid!, signal)
     } catch {}
   }
-  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const
+  // At a terminal, Ctrl-C and hangups already reach the child through the foreground group.
+  const signals = ownGroup ? ["SIGINT", "SIGTERM", "SIGHUP"] as const : ["SIGTERM"] as const
   for (const signal of signals) process.on(signal, forwardSignal)
 
   if (child.pid) await slot.hold(child.pid, ownGroup)
@@ -75,7 +88,8 @@ async function runInSlot(options: SlotOptions, command: ReadonlyArray<string>, h
 
   // Hold the slot for a daemon the command started, even when the command failed.
   if (handoffPidFile) {
-    const pid = await startedDaemonPid(handoffPidFile, spawnedAt)
+    const pid = await startedDaemonPid(handoffPidFile, spawnedAt, childStart)
+    await rejoining
     if (pid !== null) {
       const held = await slot.hold(pid, false)
       if (!held.ok) console.error(`work slot: could not hold the slot for pid ${pid}: ${held.error.message}`)
@@ -90,7 +104,7 @@ function signalNumber(signal: NodeJS.Signals | null) {
 }
 
 // A stale PID file can name an unrelated process; only one started after the command counts.
-async function startedDaemonPid(file: string, spawnedAt: number) {
+async function startedDaemonPid(file: string, spawnedAt: number, childStart: number | null) {
   let pid: number
   try {
     pid = Number((await fs.readFile(file, "utf8")).trim())
@@ -98,6 +112,8 @@ async function startedDaemonPid(file: string, spawnedAt: number) {
     return null
   }
   if (!Number.isInteger(pid) || pid <= 1) return null
+  const pidStart = processStartTicks(pid)
+  if (childStart !== null && pidStart !== null) return pidStart >= childStart ? pid : null
   const elapsed = await processElapsedMs(pid)
   // ps reports whole seconds.
   return elapsed !== null && elapsed <= Date.now() - spawnedAt + 1000 ? pid : null
@@ -108,6 +124,8 @@ type Slot = {
   limit: number
   hold: (pid: number, group: boolean) => Promise<Result<void>>
   close: () => void
+  // Resolves when workd drops the connection while the slot is in use.
+  lost: Promise<void>
 }
 
 // A waiter whose workd restarts rejoins the queue at its old place instead of failing.
@@ -131,7 +149,7 @@ async function acquireSlot(options: SlotOptions): Promise<Result<Slot>> {
 }
 
 function connectSlot(options: SlotOptions, queuedAt: string, report: (message: string) => void): Promise<Result<Slot>> {
-  const inheritedLease = process.env[leaseEnvName(options.pool)]
+  const inheritedLease = options.rejoinLease ?? process.env[leaseEnvName(options.pool)]
   const request: SlotRequest & { version: number } = {
     type: "slotAcquire",
     version: DAEMON_PROTOCOL_VERSION,
@@ -148,6 +166,9 @@ function connectSlot(options: SlotOptions, queuedAt: string, report: (message: s
     const socket = net.createConnection(daemonSocketFile())
     const pendingReplies: Array<(event: SlotEvent) => void> = []
     let granted = false
+    let closing = false
+    let markLost = () => {}
+    const lost = new Promise<void>((resolve) => { markLost = resolve })
     let buffer = ""
 
     socket.setEncoding("utf8")
@@ -157,6 +178,7 @@ function connectSlot(options: SlotOptions, queuedAt: string, report: (message: s
     })
     socket.on("close", () => {
       if (!granted) resolve(errResult("DaemonError", "connection closed"))
+      else if (!closing) markLost()
       for (const reply of pendingReplies.splice(0)) reply({ event: "error", error: "workd closed the connection" })
     })
     socket.on("data", (chunk) => {
@@ -188,7 +210,11 @@ function connectSlot(options: SlotOptions, queuedAt: string, report: (message: s
         const message: SlotHoldRequest = { type: "hold", pid, group }
         socket.write(`${JSON.stringify(message)}\n`)
       }),
-      close: () => socket.end(),
+      close: () => {
+        closing = true
+        socket.end()
+      },
+      lost,
     })
   })
 }

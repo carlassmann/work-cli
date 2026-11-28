@@ -525,7 +525,7 @@ background, even if this client is killed.
                      session, however many commands drive it).
 
 The command gets WORK_SLOT_<POOL> (nested calls reuse it instead of waiting)
-and WORK_SLOT_LIMIT (the pool limit, e.g. to size test workers).
+and WORK_POOL_LIMIT (the pool limit, e.g. to size test workers).
 
 Examples:
   work slot -- bun run check
