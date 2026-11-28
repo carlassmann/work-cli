@@ -185,6 +185,20 @@ describe("work slot", () => {
     const commandPid = Number((await fs.readFile(pidFile, "utf8")).trim())
     await waitFor(async () => !isRunning(commandPid) && (await status())[0]?.leases.length === 0)
   })
+
+  test("still ends a command ignoring SIGTERM when workd stops during the grace period", async () => {
+    const { cwd, work, spawnSlot, status } = await machine({ ci: 1 })
+    const pidFile = path.join(cwd, "command.pid")
+    const client = spawnSlot(["ci", "--", "sh", "-c", `trap '' TERM; echo $$ > ${pidFile}; sleep 30`])
+    await waitFor(async () => (await status())[0]?.leases[0]?.holders.length === 1)
+    const commandPid = Number((await fs.readFile(pidFile, "utf8")).trim())
+
+    client.kill("SIGKILL")
+    await sleep(300)
+    await work(["daemon", "stop"])
+
+    assert.equal(isRunning(commandPid), false)
+  })
 })
 
 function isRunning(pid: number) {

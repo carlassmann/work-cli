@@ -478,12 +478,13 @@ async function shutdown() {
   stopUpdateChecker()
   server.close()
   await Promise.allSettled([...activeRequests, ...(maintenanceTask ? [maintenanceTask] : [])])
-  killTerminatingCommands()
   await persistLeases()
 
   await fs.rm(daemonSocketFile(), { force: true }).catch((cause) => debugLog("workd", `rm socket: ${describe(cause)}`))
   await fs.rm(daemonPidFile(), { force: true }).catch((cause) => debugLog("workd", `rm pid: ${describe(cause)}`))
   await releaseDaemonLock()
+  // Last, so a client that disconnected during shutdown is covered too.
+  killTerminatingCommands()
   process.exit(0)
 }
 

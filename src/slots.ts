@@ -228,11 +228,11 @@ async function handleClientMessage(socket: net.Socket, name: string, message: Sl
   return hold(socket, name, message)
 }
 
-// Without work slot, killing the agent's process group would end the command too. The command
-// runs in its own group, so when its client is killed, end the command the same way.
 const terminating = new Set<number>()
 
-// A harness that gets no reaction to SIGTERM kills the group, so a command ignoring it is killed too.
+// Without work slot, killing the agent's process group would end the command too. The command
+// runs in its own group, so when its client is killed, end the command the same way. A harness
+// that gets no reaction to SIGTERM kills the group, so a command ignoring it is killed too.
 function terminateCommands(socket: net.Socket) {
   const groups = groupsOfSocket.get(socket) ?? []
   for (const group of groups) {
