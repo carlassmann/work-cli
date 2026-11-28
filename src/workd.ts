@@ -16,7 +16,7 @@ import { DAEMON_PROTOCOL_VERSION } from "./types.js"
 import { buildCommit } from "./build-info.js"
 import { installedBuildCommit, startUpdateChecker } from "./updates.js"
 import { worktreeFingerprint } from "./worktree-activity.js"
-import { handleSlotConnection, loadPersistedLeases, persistLeases, reapSlotLeases, slotStatus } from "./slots.js"
+import { handleSlotConnection, killTerminatingCommands, loadPersistedLeases, persistLeases, reapSlotLeases, slotStatus } from "./slots.js"
 import type { SlotRequest } from "./types.js"
 
 const KNOWN_COMMAND_TYPES: ReadonlySet<string> = new Set(
@@ -478,6 +478,7 @@ async function shutdown() {
   stopUpdateChecker()
   server.close()
   await Promise.allSettled([...activeRequests, ...(maintenanceTask ? [maintenanceTask] : [])])
+  killTerminatingCommands()
   await persistLeases()
 
   await fs.rm(daemonSocketFile(), { force: true }).catch((cause) => debugLog("workd", `rm socket: ${describe(cause)}`))

@@ -230,11 +230,27 @@ async function handleClientMessage(socket: net.Socket, name: string, message: Sl
 
 // Without work slot, killing the agent's process group would end the command too. The command
 // runs in its own group, so when its client is killed, end the command the same way.
+const terminating = new Set<number>()
+
 // A harness that gets no reaction to SIGTERM kills the group, so a command ignoring it is killed too.
 function terminateCommands(socket: net.Socket) {
   const groups = groupsOfSocket.get(socket) ?? []
-  for (const group of groups) signalGroup(group, "SIGTERM")
-  if (groups.length > 0) setTimeout(() => groups.filter(groupAlive).forEach((group) => signalGroup(group, "SIGKILL")), KILL_GRACE_MS).unref()
+  for (const group of groups) {
+    signalGroup(group, "SIGTERM")
+    terminating.add(group)
+  }
+  if (groups.length > 0) setTimeout(() => killTerminating(groups), KILL_GRACE_MS).unref()
+}
+
+// A restarting workd forgets the grace period, so it ends what it already started ending.
+export function killTerminatingCommands() {
+  killTerminating([...terminating])
+}
+
+function killTerminating(groups: Array<number>) {
+  for (const group of groups) {
+    if (terminating.delete(group) && groupAlive(group)) signalGroup(group, "SIGKILL")
+  }
 }
 
 function signalGroup(group: number, signal: NodeJS.Signals) {
