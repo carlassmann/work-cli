@@ -1,5 +1,6 @@
 import fs from "node:fs/promises"
 import path from "node:path"
+import { spawn } from "node:child_process"
 import { describe, test } from "node:test"
 import assert from "node:assert/strict"
 import { runCli, tempDir, writeFile } from "./test-helpers.js"
@@ -12,8 +13,13 @@ async function machine(limits: Record<string, number>) {
   return {
     cwd,
     work: (args: Array<string>) => runCli(args, options),
+    spawnSlot: (args: Array<string>) => spawn("bun", [path.resolve("src/main.ts"), "slot", ...args], {
+      cwd,
+      stdio: "ignore",
+      env: { ...process.env, WORK_STATE_ROOT: options.stateRoot, WORK_DAEMON_SYSTEMD: "0", ...options.env },
+    }),
     slot: (args: Array<string>) => runCli(["slot", ...args], options),
-    status: async () => JSON.parse((await runCli(["slot", "status", "--json"], options)).stdout) as Array<{ pool: string; leases: Array<{ holders: Array<{ pid: number }>; key?: string }> }>,
+    status: async () => JSON.parse((await runCli(["slot", "status", "--json"], options)).stdout) as Array<{ pool: string; leases: Array<{ holders: Array<{ pid: number }>; key?: string }>; waiting: Array<unknown> }>,
   }
 }
 
@@ -81,16 +87,18 @@ describe("work slot", () => {
 
   test("calls with the same key share a slot, other keys wait", async () => {
     const { slot, status } = await machine({ browser: 1 })
-    const holder = slot(["browser", "--key", "one", "--", "sleep", "1.5"])
+    const holder = slot(["browser", "--key", "one", "--", "sleep", "3"])
     await waitFor(async () => (await status())[0]?.leases.length === 1)
 
-    const startedAt = Date.now()
+    let holderDone = false
+    void holder.then(() => { holderDone = true })
     assert.equal((await slot(["browser", "--key", "one", "--", "true"])).exitCode, 0)
-    assert.ok(Date.now() - startedAt < 1000, "same key should not wait")
+    assert.equal(holderDone, false, "same key should not wait for the holder")
 
-    assert.equal((await slot(["browser", "--key", "two", "--", "true"])).exitCode, 0)
-    assert.ok(Date.now() - startedAt >= 1000, "other key should wait for the slot")
+    const other = slot(["browser", "--key", "two", "--", "true"])
+    await waitFor(async () => (await status())[0]?.waiting.length === 1)
     await holder
+    assert.equal((await other).exitCode, 0)
   })
 
   test("hands the slot to a detached daemon until it exits", async () => {
@@ -165,4 +173,25 @@ describe("work slot", () => {
     const { slot } = await machine({})
     assert.notEqual((await slot(["status", "--", "echo", "hi"])).exitCode, 0)
   })
+
+  test("ends the command when its client is killed, like a process group kill would", async () => {
+    const { cwd, spawnSlot, status } = await machine({ ci: 1 })
+    const pidFile = path.join(cwd, "command.pid")
+    const client = spawnSlot(["ci", "--", "sh", "-c", `echo $$ > ${pidFile}; sleep 30`])
+    await waitFor(async () => (await status())[0]?.leases[0]?.holders.length === 1)
+
+    client.kill("SIGKILL")
+
+    const commandPid = Number((await fs.readFile(pidFile, "utf8")).trim())
+    await waitFor(async () => !isRunning(commandPid) && (await status())[0]?.leases.length === 0)
+  })
 })
+
+function isRunning(pid: number) {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}

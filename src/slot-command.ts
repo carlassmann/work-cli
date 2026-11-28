@@ -9,7 +9,7 @@ import { processElapsedMs, processStartTicks } from "./shell.js"
 import { daemonSocketFile } from "./state.js"
 import { DAEMON_PROTOCOL_VERSION } from "./types.js"
 import type { Result } from "./result.js"
-import type { PoolStatus, SlotEvent, SlotHoldRequest, SlotLease, SlotRequest } from "./types.js"
+import type { PoolStatus, SlotClientMessage, SlotEvent, SlotLease, SlotRequest } from "./types.js"
 
 const USAGE = `usage:
   work slot [<pool>] [--key <key>] [--handoff-pid-file <file>] -- <command...>
@@ -53,6 +53,7 @@ async function runInSlot(options: SlotOptions, command: ReadonlyArray<string>, h
       if (!rejoined.ok) return
       slot = rejoined.value
       rejoinWhenLost(slot)
+      if (child.pid && child.exitCode === null) return slot.hold(child.pid, ownGroup)
     })
   })
   rejoinWhenLost(slot)
@@ -76,14 +77,19 @@ async function runInSlot(options: SlotOptions, command: ReadonlyArray<string>, h
       process.kill(ownGroup ? -child.pid! : child.pid!, signal)
     } catch {}
   }
-  // At a terminal, Ctrl-C and hangups already reach the child through the foreground group.
-  const signals = ownGroup ? ["SIGINT", "SIGTERM", "SIGHUP"] as const : ["SIGTERM"] as const
-  for (const signal of signals) process.on(signal, forwardSignal)
+  // At a terminal, Ctrl-C and hangups already reach the child through the foreground group;
+  // the client ignores them and exits with the command.
+  const ignoreSignal = () => {}
+  const forwarded = ownGroup ? ["SIGINT", "SIGTERM", "SIGHUP", "SIGQUIT"] as const : ["SIGTERM"] as const
+  const ignored = ownGroup ? [] : ["SIGINT", "SIGHUP", "SIGQUIT"] as const
+  for (const signal of forwarded) process.on(signal, forwardSignal)
+  for (const signal of ignored) process.on(signal, ignoreSignal)
 
   if (child.pid) await slot.hold(child.pid, ownGroup)
 
   const exit = await exited
-  for (const signal of signals) process.off(signal, forwardSignal)
+  for (const signal of forwarded) process.off(signal, forwardSignal)
+  for (const signal of ignored) process.off(signal, ignoreSignal)
   if (exit.error) console.error(`work slot: ${exit.error.message}`)
 
   // Hold the slot for a daemon the command started, even when the command failed.
@@ -95,7 +101,7 @@ async function runInSlot(options: SlotOptions, command: ReadonlyArray<string>, h
       if (!held.ok) console.error(`work slot: could not hold the slot for pid ${pid}: ${held.error.message}`)
     }
   }
-  slot.close()
+  await slot.close()
   process.exit(exit.code)
 }
 
@@ -123,7 +129,7 @@ type Slot = {
   lease: string
   limit: number
   hold: (pid: number, group: boolean) => Promise<Result<void>>
-  close: () => void
+  close: () => Promise<void>
   // Resolves when workd drops the connection while the slot is in use.
   lost: Promise<void>
 }
@@ -207,13 +213,14 @@ function connectSlot(options: SlotOptions, queuedAt: string, report: (message: s
           if (event.event === "held") done(ok(undefined))
           else done(errResult("DaemonError", event.event === "error" ? event.error : `unexpected slot event ${event.event}`))
         })
-        const message: SlotHoldRequest = { type: "hold", pid, group }
+        const message: SlotClientMessage = { type: "hold", pid, group }
         socket.write(`${JSON.stringify(message)}\n`)
       }),
-      close: () => {
+      close: () => new Promise<void>((done) => {
         closing = true
-        socket.end()
-      },
+        const message: SlotClientMessage = { type: "done" }
+        socket.end(`${JSON.stringify(message)}\n`, () => done())
+      }),
       lost,
     })
   })

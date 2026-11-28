@@ -7,7 +7,7 @@ import type net from "node:net"
 import { debugLog, describe } from "./result.js"
 import { isTrackedPidRunning, processElapsedMs } from "./shell.js"
 import { stateRoot } from "./state.js"
-import type { PoolStatus, SlotEvent, SlotHolder, SlotHoldRequest, SlotLease, SlotRequest, SlotWaiter } from "./types.js"
+import type { PoolStatus, SlotEvent, SlotClientMessage, SlotHolder, SlotLease, SlotRequest, SlotWaiter } from "./types.js"
 
 type Waiter = SlotWaiter & { socket: net.Socket }
 type Pool = { leases: Array<SlotLease>; waiting: Array<Waiter> }
@@ -19,6 +19,8 @@ const ANY_POOL = "*"
 const pools = new Map<string, Pool>()
 const connections = new Map<string, Set<net.Socket>>()
 const leaseOfSocket = new WeakMap<net.Socket, string>()
+const groupsOfSocket = new WeakMap<net.Socket, Array<number>>()
+const finishedSockets = new WeakSet<net.Socket>()
 
 function poolsConfigFile() {
   const configHome = process.env["XDG_CONFIG_HOME"] || path.join(os.homedir(), ".config")
@@ -205,11 +207,12 @@ export function handleSlotConnection(socket: net.Socket, request: SlotRequest) {
       const line = buffer.slice(0, newline)
       buffer = buffer.slice(newline + 1)
       void Promise.resolve()
-        .then(() => hold(socket, request.pool, JSON.parse(line) as SlotHoldRequest))
+        .then(() => handleClientMessage(socket, request.pool, JSON.parse(line) as SlotClientMessage))
         .catch((cause) => send(socket, { event: "error", error: describe(cause) }))
     }
   })
   socket.on("close", () => {
+    if (!finishedSockets.has(socket)) terminateCommands(socket)
     entry.waiting = entry.waiting.filter((other) => other.socket !== socket)
     const leaseId = leaseOfSocket.get(socket)
     if (leaseId) connections.get(leaseId)?.delete(socket)
@@ -219,8 +222,23 @@ export function handleSlotConnection(socket: net.Socket, request: SlotRequest) {
   void admit(request.pool)
 }
 
+async function handleClientMessage(socket: net.Socket, name: string, message: SlotClientMessage) {
+  if (message.type === "done") return finishedSockets.add(socket)
+  return hold(socket, name, message)
+}
+
+// Without work slot, killing the agent's process group would end the command too. The command
+// runs in its own group, so when its client is killed, end the command the same way.
+function terminateCommands(socket: net.Socket) {
+  for (const group of groupsOfSocket.get(socket) ?? []) {
+    try {
+      process.kill(-group, "SIGTERM")
+    } catch {}
+  }
+}
+
 // Adds a process to the caller's lease: its command, and later any long-lived process it started.
-async function hold(socket: net.Socket, name: string, request: SlotHoldRequest) {
+async function hold(socket: net.Socket, name: string, request: Extract<SlotClientMessage, { type: "hold" }>) {
   const lease = pool(name).leases.find((candidate) => candidate.id === leaseOfSocket.get(socket))
   if (!lease) return send(socket, { event: "error", error: "no slot is held on this connection" })
 
@@ -228,6 +246,7 @@ async function hold(socket: net.Socket, name: string, request: SlotHoldRequest) 
   const elapsed = await processElapsedMs(request.pid) ?? (request.group && groupAlive(request.pid) ? 0 : null)
   if (elapsed === null) return send(socket, { event: "error", error: `pid ${request.pid} is not running` })
 
+  if (request.group) groupsOfSocket.set(socket, [...groupsOfSocket.get(socket) ?? [], request.pid])
   if (!lease.holders.some((holder) => holder.pid === request.pid)) {
     lease.holders.push({ pid: request.pid, group: request.group, startedAt: new Date(Date.now() - elapsed).toISOString() })
     await persistLeases()
@@ -260,7 +279,7 @@ export async function slotStatus(): Promise<Array<PoolStatus>> {
   const limits = await readPoolLimits()
   const names = new Set([...pools.keys(), ...[...limits.keys()].filter((name) => name !== ANY_POOL)])
   return [...names].sort().map((name) => {
-    const entry = pool(name)
+    const entry = pools.get(name) ?? { leases: [], waiting: [] }
     return {
       pool: name,
       limit: limitFor(limits, name),

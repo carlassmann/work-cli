@@ -212,7 +212,8 @@ export type SlotRequest = {
   inheritedLease?: string
 }
 
-export type SlotHoldRequest = { type: "hold"; pid: number; group: boolean }
+// "done" tells workd the client finished normally; a client that vanishes without it was killed.
+export type SlotClientMessage = { type: "hold"; pid: number; group: boolean } | { type: "done" }
 
 export type SlotEvent =
   | { event: "queued"; position: number; holders: Array<SlotLease> }

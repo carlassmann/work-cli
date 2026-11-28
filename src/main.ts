@@ -1,5 +1,4 @@
 #!/usr/bin/env node
-import { runSlot } from "./slot-command.js"
 import path from "node:path"
 import readline from "node:readline/promises"
 import { spawn } from "node:child_process"
@@ -35,6 +34,7 @@ import { callDaemon, daemonStatus, ensureDaemon, stopDaemon } from "./daemon-cli
 import type { DaemonStatus } from "./daemon-client.js"
 import { processUnit, sessionScope } from "./systemd.js"
 import { debugLog, errResult, formatError, ok } from "./result.js"
+import { runSlot } from "./slot-command.js"
 import { formatUpdateStatus, outdatedBuildHint, readUpdateStatus, takeUpdateNotice } from "./updates.js"
 import type { Result } from "./result.js"
 import type { CommandName } from "./commands.js"
