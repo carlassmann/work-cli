@@ -60,7 +60,7 @@ export async function processCommand(pid: number, environment: NodeJS.ProcessEnv
   return psValue(pid, "command", environment)
 }
 
-async function processElapsedMs(pid: number, environment: NodeJS.ProcessEnv = process.env): Promise<number | null> {
+export async function processElapsedMs(pid: number, environment: NodeJS.ProcessEnv = process.env): Promise<number | null> {
   const value = await psValue(pid, "etime", environment)
   if (!value) return null
   const [dayPart, clockPart] = value.includes("-") ? value.split("-", 2) : ["0", value]

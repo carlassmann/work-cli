@@ -130,7 +130,9 @@ export async function createConfig(root: string, project: string): Promise<Resul
   return tryAsync("IOError", `failed to write ${configFileName}`, async () => {
     await fs.writeFile(
       file,
-      `export default {
+      `// Agents: run tests, builds and typechecks as \`work slot -- <command>\`, so parallel
+// agents on this machine take turns instead of overloading it. See: work slot --help
+export default {
   project: "${slug.value}",
   worktrees: {
     dir: "../${slug.value}.worktrees",

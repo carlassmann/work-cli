@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { runSlot } from "./slot-command.js"
 import path from "node:path"
 import readline from "node:readline/promises"
 import { spawn } from "node:child_process"
@@ -173,6 +174,7 @@ function commandHandlers(): Record<Exclude<CommandName, "help">, CommandHandler>
     doctor: runDoctor,
     prune: runPrune,
     daemon: runDaemon,
+    slot: runSlot,
     updates: runUpdates,
     docs: runDocs,
     completions: runCompletions,

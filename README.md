@@ -41,6 +41,7 @@ work up feature-x --create   # create worktree, run setup, start configured serv
 work urls feature-x          # see where everything is reachable
 work logs -f web             # tail one service
 work down feature-x          # tear it all down
+work slot -- npm test        # take turns with other agents on expensive jobs
 ```
 
 Routed commands get a stable URL of the form:
@@ -417,6 +418,39 @@ Branch names keep their real spelling; only the workspace slug is normalized (`f
 
 [tilly]: https://github.com/ccssmnn/tilly
 [jazz]: https://jazz.tools
+
+## Limit heavy jobs across agents
+
+Many agents in parallel means many test runs, builds and browsers at once, and
+the machine stalls. Prefix expensive commands with `work slot --`; they then
+take turns across all worktrees on this machine. Nothing to register:
+
+```sh
+work slot -- bun run check           # waits for a free slot, runs, releases
+work slot status                     # who holds which slot, who waits
+```
+
+Each pool allows 2 jobs at once. A machine can change that in
+`~/.config/work/pools.json`, e.g. `{ "*": 3, "browser": 4 }`. Tell your agents
+once, e.g. in `AGENTS.md`: "Run tests, builds and typechecks through
+`work slot --`."
+
+A browser outlives the command that opened it. `--handoff-pid-file` keeps the
+slot for the daemon until it exits, and `--key` lets every command of one
+session share that slot. A wrapper for `agent-browser`:
+
+```sh
+#!/bin/sh
+session=${AGENT_BROWSER_SESSION:-default}
+previous=
+for arg; do [ "$previous" = --session ] && session=$arg; previous=$arg; done
+exec work slot browser --key "$session" \
+  --handoff-pid-file "$XDG_RUNTIME_DIR/agent-browser/$session.pid" \
+  -- agent-browser "$@"
+```
+
+Set an idle timeout (`--idle-timeout` or agent-browser's `idleTimeout` config)
+so forgotten sessions give their slot back. See `work slot --help`.
 
 ## Reference
 

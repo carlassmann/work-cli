@@ -22,6 +22,7 @@ export const commandSpecs = [
   { name: "tailscale", summary: "Set up private tailnet previews.", flags: ["--domain", "-y", "--yes"] },
   { name: "doctor", summary: "Check project setup.", flags: [] },
   { name: "prune", summary: "Remove dead process records.", flags: [] },
+  { name: "slot", summary: "Take turns on expensive jobs (tests, builds, browsers).", flags: ["--key", "--handoff-pid-file", "--json"] },
   { name: "daemon", summary: "Manage workd.", flags: [] },
   { name: "updates", summary: "Show cached update status.", flags: [] },
   { name: "help", summary: "Show command help.", flags: [] },

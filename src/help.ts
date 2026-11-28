@@ -21,6 +21,9 @@ as a positional or via -w to any workspace-scoped command.
 State-only commands also work outside a project; ps/status/watch show all tracked state there.
 ls and list are aliases for ps.
 
+Run expensive commands (tests, builds, typechecks, browsers) as
+work slot -- <command>, so parallel agents on this machine take turns.
+
 Examples:
   work init tilly
   work create feature-x
@@ -38,6 +41,7 @@ Examples:
   work doctor
   work tailscale setup
   work daemon status
+  work slot -- npm test
   work docs portless
   work docs config
 
@@ -497,6 +501,39 @@ workd keeps dead records with their exit status so work ps and work logs can
 explain a crash; it drops them on its own only when their worktree is gone.
 Use this to clear them after crashes, manual kills, or machine restarts.`,
 
+  slot: `work slot
+
+Cap how many expensive jobs (tests, builds, typechecks, browsers, …) run at
+once on this machine, across all worktrees and agents. Prefix any expensive
+command with work slot --; nothing needs to be registered first. Waiters are
+served in order.
+
+Usage:
+  work slot [<pool>] [--key <key>] [--handoff-pid-file <file>] -- <command...>
+  work slot status [--json]
+
+Without <pool>, commands share the pool "default". Name a pool only for jobs
+that should not compete with the rest, like browsers. Every pool allows 2 at
+once unless this machine's ~/.config/work/pools.json says otherwise:
+  { "*": 3, "browser": 4 }
+
+A slot is held while the command runs, including anything it starts in the
+background, even if this client is killed.
+--handoff-pid-file   After the command, keep the slot for the PID in <file>
+                     until that process exits (detached daemons).
+--key <key>          Calls with the same key share one slot (one browser
+                     session, however many commands drive it).
+
+The command gets WORK_SLOT_<POOL> (nested calls reuse it instead of waiting)
+and WORK_SLOT_LIMIT (the pool limit, e.g. to size test workers).
+
+Examples:
+  work slot -- bun run check
+  work slot browser --key "$session" \\
+    --handoff-pid-file "$XDG_RUNTIME_DIR/agent-browser/$session.pid" \\
+    -- agent-browser --session "$session" open https://example.com
+  work slot status
+`,
   daemon: `work daemon
 
 Manage the background supervisor, workd.
