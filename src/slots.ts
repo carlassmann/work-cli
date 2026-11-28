@@ -263,6 +263,8 @@ function signalGroup(group: number, signal: NodeJS.Signals) {
 async function hold(socket: net.Socket, name: string, request: Extract<SlotClientMessage, { type: "hold" }>) {
   const lease = pool(name).leases.find((candidate) => candidate.id === leaseOfSocket.get(socket))
   if (!lease) return send(socket, { event: "error", error: "no slot is held on this connection" })
+  // pid 0 and negative pids address workd's own process group; pid 1 is init.
+  if (!Number.isInteger(request.pid) || request.pid <= 1) return send(socket, { event: "error", error: `invalid pid ${request.pid}` })
 
   // A group outlives a leader that exits right after starting background work.
   const elapsed = await processElapsedMs(request.pid) ?? (request.group && groupAlive(request.pid) ? 0 : null)
