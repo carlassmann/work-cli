@@ -16,9 +16,11 @@ import { DAEMON_PROTOCOL_VERSION } from "./types.js"
 import { buildCommit } from "./build-info.js"
 import { installedBuildCommit, startUpdateChecker } from "./updates.js"
 import { worktreeFingerprint } from "./worktree-activity.js"
+import { handleSlotConnection, killTerminatingCommands, loadPersistedLeases, persistLeases, reapSlotLeases, slotStatus } from "./slots.js"
+import type { SlotRequest } from "./types.js"
 
 const KNOWN_COMMAND_TYPES: ReadonlySet<string> = new Set(
-  ["run", "down", "stop", "restart", "restartTracked", "prune", "ping", "shutdown"] satisfies Array<DaemonCommand["type"]>,
+  ["run", "down", "stop", "restart", "restartTracked", "prune", "ping", "shutdown", "slotStatus"] satisfies Array<DaemonCommand["type"]>,
 )
 
 type DesiredCommand = {
@@ -71,6 +73,7 @@ for (const state of await listWorkspaceStates()) {
     }
   }
 }
+await loadPersistedLeases()
 await fs.rm(daemonSocketFile(), { force: true })
 await fs.writeFile(daemonPidFile(), `${process.pid}\n`)
 
@@ -80,11 +83,17 @@ const server = net.createServer((socket) => {
   let handled = false
 
   socket.setEncoding("utf8")
-  socket.on("data", (chunk) => {
+  socket.on("data", function onData(chunk) {
     data += chunk
 
     if (!handled && data.includes("\n")) {
       handled = true
+      const slotRequest = parseSlotRequest(data)
+      if (slotRequest) {
+        socket.off("data", onData)
+        handleSlotConnection(socket, slotRequest)
+        return
+      }
       const request = respond(socket, data).catch((cause) => {
         socket.end(`${JSON.stringify({ ok: false, tag: "DaemonError", error: describe(cause) })}\n`)
       })
@@ -98,6 +107,16 @@ const server = net.createServer((socket) => {
 server.listen(daemonSocketFile())
 const stopUpdateChecker = startUpdateChecker(buildCommit, fetch, () => installedBuildCommit() ?? buildCommit)
 
+// Own timer: maintenance can take seconds, but a freed slot should reach the next waiter quickly.
+let slotReaping = false
+const slotReaper = setInterval(() => {
+  if (shuttingDown || slotReaping) return
+  slotReaping = true
+  void reapSlotLeases()
+    .catch((cause) => debugLog("workd", `slot reap failed: ${describe(cause)}`))
+    .finally(() => { slotReaping = false })
+}, 500).unref()
+
 let maintenanceTask: Promise<void> | null = null
 const maintenanceInterval = setInterval(() => {
   if (shuttingDown || maintenanceTask) return
@@ -108,6 +127,15 @@ const maintenanceInterval = setInterval(() => {
 
 process.on("SIGTERM", () => void shutdown().catch((cause) => debugLog("workd", `shutdown failed: ${describe(cause)}`)))
 process.on("SIGINT", () => void shutdown().catch((cause) => debugLog("workd", `shutdown failed: ${describe(cause)}`)))
+
+function parseSlotRequest(payload: string): SlotRequest | null {
+  try {
+    const parsed = JSON.parse(payload.slice(0, payload.indexOf("\n"))) as Record<string, unknown>
+    return parsed["type"] === "slotAcquire" && parsed["version"] === DAEMON_PROTOCOL_VERSION && !shuttingDown ? parsed as SlotRequest : null
+  } catch {
+    return null
+  }
+}
 
 async function respond(socket: net.Socket, payload: string) {
   const response = await handlePayload(payload)
@@ -237,6 +265,9 @@ async function handleCommand(command: DaemonCommand): Promise<Result<unknown>> {
 
     case "prune":
       return pruneCommands(command.environment)
+
+    case "slotStatus":
+      return { ok: true, value: await slotStatus() }
 
     case "shutdown":
       setTimeout(() => void shutdown().catch((cause) => debugLog("workd", `shutdown failed: ${describe(cause)}`)), 10)
@@ -443,13 +474,17 @@ async function shutdown() {
   shuttingDown = true
 
   clearInterval(maintenanceInterval)
+  clearInterval(slotReaper)
   stopUpdateChecker()
   server.close()
   await Promise.allSettled([...activeRequests, ...(maintenanceTask ? [maintenanceTask] : [])])
+  await persistLeases()
 
   await fs.rm(daemonSocketFile(), { force: true }).catch((cause) => debugLog("workd", `rm socket: ${describe(cause)}`))
   await fs.rm(daemonPidFile(), { force: true }).catch((cause) => debugLog("workd", `rm pid: ${describe(cause)}`))
   await releaseDaemonLock()
+  // Last, so a client that disconnected during shutdown is covered too.
+  killTerminatingCommands()
   process.exit(0)
 }
 

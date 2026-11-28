@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -60,7 +61,7 @@ export async function processCommand(pid: number, environment: NodeJS.ProcessEnv
   return psValue(pid, "command", environment)
 }
 
-async function processElapsedMs(pid: number, environment: NodeJS.ProcessEnv = process.env): Promise<number | null> {
+export async function processElapsedMs(pid: number, environment: NodeJS.ProcessEnv = process.env): Promise<number | null> {
   const value = await psValue(pid, "etime", environment)
   if (!value) return null
   const [dayPart, clockPart] = value.includes("-") ? value.split("-", 2) : ["0", value]
@@ -91,6 +92,17 @@ async function psValue(pid: number, field: string, environment: NodeJS.ProcessEn
     } catch {}
   }
   return null
+}
+
+// Linux only: start time in clock ticks since boot, exact enough to order two processes.
+export function processStartTicks(pid: number): number | null {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+    const ticks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19])
+    return Number.isFinite(ticks) ? ticks : null
+  } catch {
+    return null
+  }
 }
 
 export function resolveHome(file: string, home = os.homedir()) {

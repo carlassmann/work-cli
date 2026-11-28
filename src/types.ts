@@ -98,7 +98,7 @@ export type WorkspaceState = WorkspaceRecord & {
   worktreeFingerprint?: string
 }
 
-export const DAEMON_PROTOCOL_VERSION = 13
+export const DAEMON_PROTOCOL_VERSION = 14
 
 export type DaemonCommand =
   | {
@@ -147,6 +147,9 @@ export type DaemonCommand =
   | {
       type: "shutdown"
     }
+  | {
+      type: "slotStatus"
+    }
 
 export type StartResult = {
   record: CommandRecord
@@ -162,7 +165,61 @@ type DaemonResults = {
   stop: boolean
   prune: number
   shutdown: { stopping: true }
+  slotStatus: Array<PoolStatus>
 }
+
+// group: the PID leads its own process group, and every process left in that group holds the slot.
+export type SlotHolder = { pid: number; startedAt: string; group: boolean }
+
+export type SlotLease = {
+  id: string
+  pool: string
+  holders: Array<SlotHolder>
+  cwd: string
+  label: string
+  key?: string
+  grantedAt: string
+}
+
+export type SlotWaiter = {
+  id: string
+  pool: string
+  clientPid: number
+  cwd: string
+  label: string
+  key?: string
+  inheritedLease?: string
+  queuedAt: string
+}
+
+export type PoolStatus = {
+  pool: string
+  limit: number
+  leases: Array<SlotLease>
+  waiting: Array<SlotWaiter>
+}
+
+// A slot stays held while any client connection on it is open or any of its holders lives.
+export type SlotRequest = {
+  type: "slotAcquire"
+  pool: string
+  clientPid: number
+  cwd: string
+  label: string
+  // Kept across reconnects, so a waiter keeps its place when workd restarts.
+  queuedAt: string
+  key?: string
+  inheritedLease?: string
+}
+
+// "done" tells workd the client finished normally; a client that vanishes without it was killed.
+export type SlotClientMessage = { type: "hold"; pid: number; group: boolean } | { type: "done" }
+
+export type SlotEvent =
+  | { event: "queued"; position: number; holders: Array<SlotLease> }
+  | { event: "granted"; lease: string; shared: boolean; limit: number }
+  | { event: "held"; pid: number }
+  | { event: "error"; error: string }
 
 export type DaemonResultType<K extends DaemonCommand["type"]> = K extends keyof DaemonResults ? DaemonResults[K] : never
 

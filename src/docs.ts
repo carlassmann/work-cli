@@ -22,7 +22,10 @@ Core workflow:
   work doctor
   work daemon status
   work prune
-  work down feature-x`,
+  work down feature-x
+
+Expensive jobs (tests, builds, typechecks, browsers):
+  work slot -- npm test     waits for a free slot on this machine, then runs`,
 
   config: `work.config.js is executable JavaScript.
 
@@ -193,6 +196,18 @@ Why:
   git already knows branches and worktrees
   existing git tools keep working
   work can stay a small orchestration layer`,
+
+  slot: `Many agents in parallel run many tests, builds and browsers at once and
+overload the machine. work slot makes them take turns, per machine, across all
+worktrees and projects. Nothing to register; prefix the command:
+
+  work slot -- npm test
+  work slot -- bun run typecheck
+  work slot status
+
+Every pool allows 2 jobs at once; a machine can change that in
+~/.config/work/pools.json. Browsers that outlive their command use a named pool,
+--key and --handoff-pid-file. Full reference: work slot --help`,
 
   daemon: `workd is the background supervisor.
 
