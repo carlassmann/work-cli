@@ -213,7 +213,8 @@ export type SlotRequest = {
 }
 
 // "done" tells workd the client finished normally; a client that vanishes without it was killed.
-export type SlotClientMessage = { type: "hold"; pid: number; group: boolean } | { type: "done" }
+// pidNamespace: the client's, as in /proc/self/ns/pid; a sandboxed client's PIDs mean other processes to workd.
+export type SlotClientMessage = { type: "hold"; pid: number; group: boolean; pidNamespace?: string } | { type: "done" }
 
 export type SlotEvent =
   | { event: "queued"; position: number; holders: Array<SlotLease> }
