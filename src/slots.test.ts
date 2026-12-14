@@ -13,7 +13,7 @@ async function machine(limits: Record<string, number>) {
   return {
     cwd,
     work: (args: Array<string>) => runCli(args, options),
-    spawnSlot: (args: Array<string>) => spawn("bun", [path.resolve("src/main.ts"), "slot", ...args], {
+    spawnSlot: (args: Array<string>, wrapper: Array<string> = []) => spawn([...wrapper, "bun"][0]!, [...wrapper.slice(1), ...wrapper.length > 0 ? ["bun"] : [], path.resolve("src/main.ts"), "slot", ...args], {
       cwd,
       stdio: "ignore",
       env: { ...process.env, WORK_STATE_ROOT: options.stateRoot, WORK_DAEMON_SYSTEMD: "0", ...options.env },
@@ -198,6 +198,23 @@ describe("work slot", () => {
     await work(["daemon", "stop"])
 
     assert.equal(isRunning(commandPid), false)
+  })
+
+  test("records a sandboxed command by the PID workd sees, so the slot frees when it exits", { skip: process.platform !== "linux" }, async () => {
+    const { cwd, work, spawnSlot, status } = await machine({ ci: 1 })
+    const pidFile = path.join(cwd, "command.pid")
+    await work(["daemon", "start"])
+    const client = spawnSlot(["ci", "--", "sh", "-c", `echo $$ > ${pidFile}; sleep 1`], ["unshare", "--user", "--map-root-user", "--pid", "--fork", "--mount-proc"])
+    await waitFor(async () => (await status())[0]?.leases[0]?.holders.length === 1)
+
+    const sandboxPid = Number((await fs.readFile(pidFile, "utf8")).trim())
+    const holderPid = (await status())[0]!.leases[0]!.holders[0]!.pid
+    const holderIds = (await fs.readFile(`/proc/${holderPid}/status`, "utf8")).match(/^NSpid:\s+(.*)$/m)![1]!.split(/\s+/).map(Number)
+    assert.deepEqual([holderIds[0], holderIds.at(-1)], [holderPid, sandboxPid])
+    assert.notEqual(holderPid, sandboxPid)
+
+    await new Promise((resolve) => client.on("exit", resolve))
+    await waitFor(async () => (await status())[0]?.leases.length === 0)
   })
 })
 

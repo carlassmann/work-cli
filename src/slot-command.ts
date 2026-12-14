@@ -5,7 +5,7 @@ import { spawn } from "node:child_process"
 import { ensureDaemon, sendDaemon } from "./daemon-client.js"
 import { parseArgs } from "./parse.js"
 import { errResult, ok } from "./result.js"
-import { processElapsedMs, processStartTicks } from "./shell.js"
+import { pidNamespace, processElapsedMs, processStartTicks } from "./shell.js"
 import { daemonSocketFile } from "./state.js"
 import { DAEMON_PROTOCOL_VERSION } from "./types.js"
 import type { Result } from "./result.js"
@@ -214,7 +214,8 @@ function connectSlot(options: SlotOptions, queuedAt: string, report: (message: s
           if (event.event === "held") done(ok(undefined))
           else done(errResult("DaemonError", event.event === "error" ? event.error : `unexpected slot event ${event.event}`))
         })
-        const message: SlotClientMessage = { type: "hold", pid, group }
+        const namespace = pidNamespace("self")
+        const message: SlotClientMessage = { type: "hold", pid, group, ...(namespace ? { pidNamespace: namespace } : {}) }
         socket.write(`${JSON.stringify(message)}\n`)
       }),
       close: () => new Promise<void>((done) => {

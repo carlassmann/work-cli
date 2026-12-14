@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs"
+import { readFileSync, readlinkSync } from "node:fs"
 import fs from "node:fs/promises"
 import os from "node:os"
 import path from "node:path"
@@ -100,6 +100,14 @@ export function processStartTicks(pid: number): number | null {
     const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
     const ticks = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19])
     return Number.isFinite(ticks) ? ticks : null
+  } catch {
+    return null
+  }
+}
+
+export function pidNamespace(pid: number | "self"): string | null {
+  try {
+    return readlinkSync(`/proc/${pid}/ns/pid`)
   } catch {
     return null
   }

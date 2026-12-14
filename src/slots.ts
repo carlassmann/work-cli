@@ -5,7 +5,7 @@ import os from "node:os"
 import path from "node:path"
 import type net from "node:net"
 import { debugLog, describe } from "./result.js"
-import { isTrackedPidRunning, processElapsedMs } from "./shell.js"
+import { isTrackedPidRunning, pidNamespace, processElapsedMs } from "./shell.js"
 import { stateRoot } from "./state.js"
 import type { PoolStatus, SlotEvent, SlotClientMessage, SlotHolder, SlotLease, SlotRequest, SlotWaiter } from "./types.js"
 
@@ -265,17 +265,40 @@ async function hold(socket: net.Socket, name: string, request: Extract<SlotClien
   if (!lease) return send(socket, { event: "error", error: "no slot is held on this connection" })
   // pid 0 and negative pids address workd's own process group; pid 1 is init.
   if (!Number.isInteger(request.pid) || request.pid <= 1) return send(socket, { event: "error", error: `invalid pid ${request.pid}` })
+  const pid = pidSeenByWorkd(request)
 
   // A group outlives a leader that exits right after starting background work.
-  const elapsed = await processElapsedMs(request.pid) ?? (request.group && groupAlive(request.pid) ? 0 : null)
-  if (elapsed === null) return send(socket, { event: "error", error: `pid ${request.pid} is not running` })
+  const elapsed = pid === null ? null : await processElapsedMs(pid) ?? (request.group && groupAlive(pid) ? 0 : null)
+  if (pid === null || elapsed === null) return send(socket, { event: "error", error: `pid ${request.pid} is not running` })
 
-  if (request.group) groupsOfSocket.set(socket, [...groupsOfSocket.get(socket) ?? [], request.pid])
-  if (!lease.holders.some((holder) => holder.pid === request.pid)) {
-    lease.holders.push({ pid: request.pid, group: request.group, startedAt: new Date(Date.now() - elapsed).toISOString() })
+  if (request.group) groupsOfSocket.set(socket, [...groupsOfSocket.get(socket) ?? [], pid])
+  if (!lease.holders.some((holder) => holder.pid === pid)) {
+    lease.holders.push({ pid, group: request.group, startedAt: new Date(Date.now() - elapsed).toISOString() })
     await persistLeases()
   }
   send(socket, { event: "held", pid: request.pid })
+}
+
+// In a sandbox with its own PID namespace, the client's PIDs name other processes here (often kernel
+// threads that never exit). /proc/<pid>/status lists each process's IDs from workd's namespace inward.
+function pidSeenByWorkd(request: Extract<SlotClientMessage, { type: "hold" }>) {
+  if (!request.pidNamespace || request.pidNamespace === pidNamespace("self")) return request.pid
+  const field = request.group ? "NSpgid" : "NSpid"
+  for (const entry of readdirSync("/proc")) {
+    if (!/^\d+$/.test(entry) || pidNamespace(Number(entry)) !== request.pidNamespace) continue
+    const ids = namespacedIds(entry, field)
+    if (ids?.at(-1) === request.pid) return ids[0]!
+  }
+  return null
+}
+
+function namespacedIds(pid: string, field: "NSpid" | "NSpgid") {
+  try {
+    const line = readFileSync(`/proc/${pid}/status`, "utf8").split("\n").find((candidate) => candidate.startsWith(`${field}:`))
+    return line?.slice(field.length + 1).trim().split(/\s+/).map(Number)
+  } catch {
+    return undefined
+  }
 }
 
 async function reap(name: string) {
